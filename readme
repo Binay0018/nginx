@@ -1,0 +1,493 @@
+# NotesHub — Production-Style Nginx Reverse Proxy & Load Balancer
+
+A hands-on project demonstrating how Nginx serves a React frontend, reverse-proxies API requests, distributes traffic across multiple Node.js backend instances, and handles backend failures using timeouts and retries.
+
+## Tech Stack
+
+- React 19 + Vite
+- Node.js + Express
+- Nginx 1.30.9
+- Docker + Docker Compose
+- PowerShell (Windows)
+
+## Architecture
+
+```text
+                  Client / Browser
+                         |
+                         v
+                  Nginx (Port 8080)
+                         |
+             +-----------+-----------+
+             |                       |
+             v                       v
+        React Frontend          /api/* Requests
+        Static Files                  |
+                                      v
+                              notes_backend
+                                      |
+                         +------------+------------+
+                         |            |            |
+                         v            v            v
+                      Backend1    Backend2     Backend3
+                      Port 3000   Port 3000    Port 3000
+                         |            |            |
+                         +------------+------------+
+                                      |
+                                Express API
+```
+
+## Project Structure
+
+```text
+NotesHub/
+├── backend/
+│   ├── package.json
+│   ├── server.js
+│   └── Dockerfile
+├── frontend/
+│   ├── index.html
+│   ├── package.json
+│   └── src/
+│       ├── App.jsx
+│       └── main.jsx
+├── nginx/
+│   └── default.conf
+├── Dockerfile
+├── docker-compose.yml
+├── .dockerignore
+└── README.md
+```
+
+## Run the Project
+
+From the project root:
+
+```powershell
+docker compose up --build -d
+```
+
+Check containers:
+
+```powershell
+docker compose ps
+```
+
+Test Nginx configuration:
+
+```powershell
+docker compose exec nginx nginx -t
+```
+
+Frontend:
+
+```text
+http://localhost:8080/
+```
+
+API health:
+
+```text
+http://localhost:8080/api/health
+```
+
+## Topic 1 — Nginx Configuration, Static Files & try_files
+
+### What was implemented?
+
+- Configured an Nginx server block.
+- Served React production build files.
+- Configured exact-match health endpoint.
+- Used `try_files` for static files and SPA routing.
+- Returned 404 for missing assets.
+
+### Important configuration
+
+```nginx
+server {
+    listen 80;
+    server_name localhost;
+
+    root /usr/share/nginx/html;
+    index index.html;
+
+    location = /health {
+        default_type text/plain;
+        return 200 "NotesHub Nginx is running\n";
+    }
+
+    location ^~ /assets/ {
+        try_files $uri =404;
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}
+```
+
+### Important directives
+
+| Directive | Purpose |
+|---|---|
+| `listen` | Port on which Nginx listens |
+| `server_name` | Matches hostname |
+| `root` | Defines document root |
+| `index` | Default index file |
+| `location` | Matches request URI |
+| `try_files` | Checks file existence and fallback |
+| `return` | Returns a specific HTTP response |
+
+### Tests performed
+
+- `/` returned 200 OK.
+- `/health` returned 200 OK.
+- `/dashboard` returned 200 OK through SPA fallback.
+- `/assets/missing.js` returned 404 Not Found.
+
+### Debugging experience
+
+Temporarily changed the SPA fallback to:
+
+```nginx
+try_files $uri =404;
+```
+
+The `/dashboard` route then returned 404.
+
+Restored:
+
+```nginx
+try_files $uri $uri/ /index.html;
+```
+
+After rebuilding, `/dashboard` returned 200 again.
+
+---
+
+## Topic 2 — Reverse Proxy & Forwarded Headers
+
+### What was implemented?
+
+- Created a Node.js Express API.
+- Configured Nginx as a reverse proxy.
+- Forwarded client and protocol information to backend.
+
+### Nginx configuration
+
+```nginx
+location /api/ {
+    proxy_pass http://notes_backend;
+
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
+### Important directives
+
+| Directive | Purpose |
+|---|---|
+| `proxy_pass` | Forwards request to backend |
+| `proxy_set_header` | Sets forwarded request headers |
+| `$host` | Original host |
+| `$remote_addr` | Address of immediate client |
+| `$proxy_add_x_forwarded_for` | Preserves forwarding chain |
+| `$scheme` | Original request protocol |
+
+### Important concept: proxy_pass trailing slash
+
+```nginx
+proxy_pass http://notes_backend;
+```
+
+Preserves the `/api/` prefix in the forwarded URI.
+
+### Tests performed
+
+- `/api/health` returned Express JSON.
+- `/api/notes` returned sample notes.
+- Forwarded headers were inspected during debugging.
+
+---
+
+## Topic 3 — Load Balancing
+
+### What was implemented?
+
+Created three independent backend services:
+
+- backend1
+- backend2
+- backend3
+
+Nginx distributes requests across the upstream group.
+
+### Upstream configuration
+
+Round Robin:
+
+```nginx
+upstream notes_backend {
+    server backend1:3000;
+    server backend2:3000;
+    server backend3:3000;
+}
+```
+
+Least Connections:
+
+```nginx
+upstream notes_backend {
+    least_conn;
+
+    server backend1:3000;
+    server backend2:3000;
+    server backend3:3000;
+}
+```
+
+IP Hash:
+
+```nginx
+upstream notes_backend {
+    ip_hash;
+
+    server backend1:3000;
+    server backend2:3000;
+    server backend3:3000;
+}
+```
+
+### Load-balancing algorithms
+
+| Algorithm | Behaviour |
+|---|---|
+| Round Robin | Distributes requests sequentially |
+| Least Connections | Selects backend with fewer active connections |
+| IP Hash | Maps the same client IP consistently to a backend |
+
+### Tests performed
+
+- Round Robin: requests reached all three backend instances.
+- Least Connections: concurrent requests reached all three backend instances. The test demonstrated distribution, not a direct measurement of each backend's active connection count.
+- IP Hash: repeated requests from the same client IP reached the same backend.
+
+### Docker Compose architecture
+
+Three separately named services were configured instead of relying on one replicated service name.
+
+---
+
+## Topic 4 — Failover, Timeouts & Retries
+
+### What was implemented?
+
+- Configured passive backend failure detection.
+- Configured connection, send and read timeouts.
+- Configured retry conditions and retry limit.
+- Simulated backend failure.
+- Tested slow backend response.
+- Verified 504 Gateway Time-out.
+
+### Final Nginx configuration
+
+```nginx
+upstream notes_backend {
+    ip_hash;
+
+    server backend1:3000 max_fails=2 fail_timeout=10s;
+    server backend2:3000 max_fails=2 fail_timeout=10s;
+    server backend3:3000 max_fails=2 fail_timeout=10s;
+}
+
+server {
+    listen 80;
+    server_name localhost;
+
+    root /usr/share/nginx/html;
+    index index.html;
+
+    location = /health {
+        default_type text/plain;
+        return 200 "NotesHub Nginx is running\n";
+    }
+
+    location /api/ {
+        proxy_pass http://notes_backend;
+
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_connect_timeout 3s;
+        proxy_send_timeout 5s;
+        proxy_read_timeout 5s;
+
+        proxy_next_upstream error timeout http_502 http_503 http_504;
+        proxy_next_upstream_tries 3;
+    }
+
+    location ^~ /assets/ {
+        try_files $uri =404;
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}
+```
+
+### Understanding failover directives
+
+| Directive | Meaning |
+|---|---|
+| `max_fails=2` | Failure threshold for passive health checks |
+| `fail_timeout=10s` | Failure tracking and temporary unavailability period |
+| `proxy_connect_timeout 3s` | Maximum connection establishment wait |
+| `proxy_send_timeout 5s` | Timeout between successive writes to backend |
+| `proxy_read_timeout 5s` | Timeout between successive reads from backend |
+| `proxy_next_upstream` | Defines retry-triggering conditions |
+| `proxy_next_upstream_tries 3` | Limits upstream attempts |
+
+### Backend failure test
+
+Stopped backend1:
+
+```powershell
+docker compose stop backend1
+```
+
+Sent five API requests:
+
+```powershell
+1..5 | ForEach-Object {
+    curl.exe -s -i -H "Connection: close" http://localhost:8080/api/health
+}
+```
+
+**Observed result:** All five requests returned HTTP 200 OK from a healthy backend.
+
+### Timeout test
+
+Temporarily created an API endpoint with an 8-second delay.
+
+With a 5-second `proxy_read_timeout`, the initial test returned 200 because the running Nginx container still had its old configuration.
+
+After rebuilding Nginx with the updated configuration, the test returned:
+
+```text
+HTTP/1.1 504 Gateway Time-out
+Total time: 14.969403s
+```
+
+This demonstrated timeout and retry behaviour across upstream attempts.
+
+### Important learning
+
+- `proxy_read_timeout` is an inactivity timeout between successive reads, not a strict total request-duration limit.
+- Passive health checks are not the same as active health checks.
+- Retry behaviour depends on the configured failure conditions and request type.
+- Retrying non-idempotent requests can create duplicate-operation risks. Use care with POST/payment operations.
+
+### Cleanup
+
+- Removed the temporary `/api/slow` endpoint.
+- Rebuilt all three backend services.
+- Restored `ip_hash`.
+- Rebuilt Nginx with the final configuration.
+- Verified normal API response: HTTP 200 OK.
+
+---
+
+## One-minute Interview Explanation
+
+"I built NotesHub as a production-style reverse proxy and load-balancing project using Nginx, Docker Compose, React and Node.js.
+
+Nginx serves the React frontend as static files and forwards API requests to an Express backend. I created three separate backend instances and configured upstream load balancing using Round Robin, Least Connections and IP Hash.
+
+I also implemented passive failover settings, proxy connection and read timeouts, and retry conditions. I simulated backend failures and slow API responses to observe how Nginx handles upstream failures and returns 504 Gateway Time-out when all configured attempts fail.
+
+This project helped me understand reverse proxies, upstream servers, Docker networking, load balancing, failover and production troubleshooting."
+
+---
+
+## Interview Questions & Answers
+
+**1. What is a reverse proxy?**
+
+A reverse proxy sits in front of backend servers and forwards client requests to them.
+
+**2. What is an upstream block?**
+
+It defines a group of backend servers that Nginx can use.
+
+**3. What is the difference between 502 and 504?**
+
+- 502: Bad Gateway — invalid or unsuccessful response from upstream.
+- 504: Gateway Timeout — upstream did not respond within the applicable timeout.
+
+**4. What is passive health checking?**
+
+Nginx observes failures during actual requests and can temporarily mark a server unavailable.
+
+**5. What is the difference between `proxy_connect_timeout` and `proxy_read_timeout`?**
+
+Connect timeout applies while establishing the backend connection. Read timeout applies between successive reads from the backend.
+
+**6. What is `proxy_next_upstream`?**
+
+It specifies which errors or conditions allow Nginx to try another upstream server.
+
+**7. What is IP Hash?**
+
+It maps requests from a client IP consistently to an upstream server, subject to server availability and configuration.
+
+**8. Does a 5-second read timeout mean the entire request must finish in 5 seconds?**
+
+No. It limits the interval between successive read operations.
+
+**9. Can retrying a POST request be dangerous?**
+
+Yes. A retry may repeat an operation if the original request was processed but its response was lost. Idempotency controls are important.
+
+---
+
+## One-Page Revision Sheet
+
+| Concept | Remember |
+|---|---|
+| Reverse Proxy | Client → Nginx → Backend |
+| Upstream | Backend server group |
+| Round Robin | Sequential distribution |
+| Least Connections | Fewer active connections |
+| IP Hash | Client IP-based mapping |
+| `max_fails` | Passive failure threshold |
+| `fail_timeout` | Failure tracking / unavailable period |
+| Connect Timeout | Connection establishment |
+| Send Timeout | Writing request to backend |
+| Read Timeout | Waiting between backend reads |
+| `proxy_next_upstream` | Retry conditions |
+| 502 | Bad Gateway |
+| 503 | Service Unavailable |
+| 504 | Gateway Timeout |
+
+---
+
+## Project Progress
+
+- [x] Topic 1 — Nginx Config & Static Files
+- [x] Topic 2 — Reverse Proxy
+- [x] Topic 3 — Load Balancing
+- [x] Topic 4 — Failover, Timeouts & Retries
+- [ ] Topic 5 — HTTPS, HTTP/2 & Redirects
+- [ ] Topic 6 — Gzip & Caching
+- [ ] Topic 7 — Rate Limiting & Security
+- [ ] Topic 8 — WebSockets
+- [ ] Topic 9 — Logging & Debugging
+- [ ] Topic 10 — Linux VM & Deployment
+
+**Progress: 4/10 topics completed (40%).**
