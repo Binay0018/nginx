@@ -1,181 +1,1331 @@
-## 6. Topic 8 — WebSocket Support with Nginx
+# NotesHub — Production-Style Nginx Reverse Proxy & Load Balancer
 
-**Concepts:**
-- WebSocket protocol.
-- HTTP Upgrade mechanism.
-- Persistent connections.
-- WebSocket reverse proxying.
-- Secure WebSockets (WSS).
+A hands-on DevOps and backend infrastructure project demonstrating how to deploy a React frontend and multiple Node.js backend instances behind Nginx using Docker Compose.
 
-Implemented WebSocket support using the Node.js `ws` package.
+## 1. Project Overview
 
-The Express backend uses Node.js HTTP server integration with a WebSocket server listening on `/ws`.
+NotesHub is a containerized web application designed to understand and implement real-world Nginx concepts.
 
-**Nginx configuration:**
+The project includes:
+
+- React frontend served through Nginx.
+- Node.js + Express backend.
+- Multiple backend instances.
+- Nginx reverse proxy.
+- Load balancing.
+- Backend failover and timeout handling.
+- HTTPS using SSL/TLS.
+- HTTP-to-HTTPS redirection.
+- HTTP/2 support.
+- Gzip compression.
+- Browser caching and proxy caching.
+- API rate limiting.
+- Security headers and Content Security Policy (CSP).
+- Hidden-file access protection.
+- Docker Compose-based deployment.
+
+### Tech Stack
+
+| Technology | Purpose |
+|---|---|
+| React + Vite | Frontend |
+| Node.js | Backend runtime |
+| Express.js | REST API |
+| Nginx | Web server, reverse proxy and load balancer |
+| Docker | Containerization |
+| Docker Compose | Multi-container orchestration |
+| OpenSSL | SSL certificate generation |
+| HTTP/2 | Modern HTTP protocol |
+
+## 2. Architecture
+
+```text
+                  CLIENT / BROWSER
+                         |
+              HTTP :8080 / HTTPS :8443
+                         |
+                         v
+              +---------------------+
+              |       NGINX         |
+              |                     |
+              | Static File Server  |
+              | Reverse Proxy       |
+              | Load Balancer       |
+              | TLS Termination     |
+              | Gzip Compression    |
+              | HTTP Caching        |
+              | Rate Limiting       |
+              | Security Headers    |
+              +---------------------+
+                         |
+                Upstream Group
+                 notes_backend
+                         |
+          +--------------+--------------+
+          |              |              |
+          v              v              v
+     +---------+    +---------+    +---------+
+     |Backend 1|    |Backend 2|    |Backend 3|
+     | Express |    | Express |    | Express |
+     |  :3000  |    |  :3000  |    |  :3000  |
+     +---------+    +---------+    +---------+
+```
+
+### Request Flow
+
+1. Client sends an HTTP or HTTPS request.
+2. HTTP requests are redirected to HTTPS.
+3. Nginx terminates the TLS connection.
+4. Static frontend requests are served directly by Nginx.
+5. API requests are forwarded to the backend upstream group.
+6. Nginx distributes requests among backend instances according to the configured load-balancing method.
+7. Express processes the request and returns JSON.
+8. Nginx applies relevant caching and security policies before returning the response.
+
+## 3. Project Structure
+
+```text
+NotesHub/
+│
+├── backend/
+│   ├── package.json
+│   ├── server.js
+│   └── Dockerfile
+│
+├── frontend/
+│   ├── index.html
+│   ├── package.json
+│   └── src/
+│       ├── App.jsx
+│       └── main.jsx
+│
+├── nginx/
+│   ├── default.conf
+│   └── certs/
+│       ├── noteshub.crt
+│       └── noteshub.key
+│
+├── Dockerfile
+├── docker-compose.yml
+├── .dockerignore
+├── .gitignore
+└── README.md
+```
+
+**Security:** The `nginx/certs/` directory contains local development certificates and must remain excluded from Git.
+
+## 4. Docker Configuration
+
+### Root Dockerfile
+
+The Dockerfile uses a multi-stage build.
+
+```dockerfile
+FROM node:24-alpine AS build
+
+WORKDIR /app
+
+COPY frontend/package*.json ./
+RUN npm install
+
+COPY frontend/ ./
+RUN npm run build
+
+
+FROM nginx:1.30.9-alpine
+
+COPY nginx/default.conf /etc/nginx/conf.d/default.conf
+COPY --from=build /app/dist /usr/share/nginx/html
+
+COPY nginx/certs/ /etc/nginx/certs/
+
+EXPOSE 80 443
+```
+
+**Why multi-stage builds?**
+
+- First stage builds the React application.
+- Second stage uses a lightweight Nginx image.
+- Only production build files are copied into the final image.
+- Node.js build dependencies are not required in the final Nginx image.
+
+### Backend Dockerfile
+
+```dockerfile
+FROM node:24-alpine
+
+WORKDIR /app
+
+COPY package*.json ./
+
+RUN npm install --omit=dev
+
+COPY server.js ./
+
+EXPOSE 3000
+
+CMD ["npm", "start"]
+```
+
+### Docker Compose
+
+```yaml
+services:
+  nginx:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: noteshub-nginx
+    ports:
+      - "8080:80"
+      - "8443:443"
+    depends_on:
+      - backend1
+      - backend2
+      - backend3
+    restart: unless-stopped
+
+  backend1:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    expose:
+      - "3000"
+    restart: unless-stopped
+
+  backend2:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    expose:
+      - "3000"
+    restart: unless-stopped
+
+  backend3:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    expose:
+      - "3000"
+    restart: unless-stopped
+```
+
+`ports` publishes a container port to the host, while `expose` makes the backend port available to other services on the Docker network without publishing it to the host.
+
+## 5. Nginx Configuration
+
+The Nginx configuration evolved throughout the project. The following are the important configuration sections implemented and tested.
+
+### Upstream Configuration
 
 ```nginx
-location = /ws {
-    proxy_pass http://notes_backend;
+upstream notes_backend {
+    ip_hash;
 
-    proxy_http_version 1.1;
-    proxy_set_header Upgrade $http_upgrade;
-    proxy_set_header Connection "upgrade";
+    server backend1:3000 max_fails=2 fail_timeout=10s;
+    server backend2:3000 max_fails=2 fail_timeout=10s;
+    server backend3:3000 max_fails=2 fail_timeout=10s;
+}
+```
+
+### HTTP-to-HTTPS Redirect
+
+```nginx
+server {
+    listen 80;
+    server_name localhost;
+
+    return 301 https://$host:8443$request_uri;
+}
+```
+
+### HTTPS Configuration
+
+```nginx
+server {
+    listen 443 ssl;
+    http2 on;
+
+    server_name localhost;
+
+    server_tokens off;
+
+    ssl_certificate /etc/nginx/certs/noteshub.crt;
+    ssl_certificate_key /etc/nginx/certs/noteshub.key;
+
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    root /usr/share/nginx/html;
+    index index.html;
+}
+```
+
+### Proxy Cache Configuration
+
+Defined at the HTTP context level, before the upstream and server blocks:
+
+```nginx
+proxy_cache_path /var/cache/nginx
+    levels=1:2
+    keys_zone=NOTESHUB:10m
+    max_size=100m
+    inactive=60m
+    use_temp_path=off;
+```
+
+### API Proxy Caching
+
+An exact-match location is used for `/api/notes` so caching is limited to the selected endpoint.
+
+```nginx
+location = /api/notes {
+    proxy_pass http://notes_backend;
 
     proxy_set_header Host $host;
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
 
-    proxy_read_timeout 3600s;
-    proxy_send_timeout 3600s;
+    proxy_cache NOTESHUB;
+    proxy_cache_valid 200 30s;
+    proxy_cache_key "$scheme$request_method$host$request_uri";
+
+    proxy_cache_bypass $http_cache_control;
+    proxy_no_cache $http_cache_control;
+
+    add_header X-Cache-Status $upstream_cache_status always;
+
+    # Security headers are also configured in this location.
+}
+```
+
+The bypass directives allow requests carrying a non-empty `Cache-Control` request header to bypass the cache and prevent the response from being stored.
+
+### Gzip Configuration
+
+```nginx
+gzip on;
+gzip_vary on;
+gzip_min_length 1024;
+gzip_proxied any;
+gzip_comp_level 6;
+
+gzip_types
+    text/plain
+    text/css
+    text/javascript
+    application/javascript
+    application/json
+    application/xml
+    image/svg+xml;
+```
+
+### Browser Caching
+
+Hashed frontend assets:
+
+```nginx
+location ^~ /assets/ {
+    try_files $uri =404;
+
+    add_header Cache-Control "public, max-age=31536000, immutable" always;
+}
+```
+
+Frontend HTML:
+
+```nginx
+location / {
+    try_files $uri $uri/ /index.html;
+
+    add_header Cache-Control "no-cache" always;
+}
+```
+
+### Security Headers
+
+The following headers were added to the HTTPS server and relevant locations:
+
+```nginx
+add_header X-Content-Type-Options "nosniff" always;
+add_header X-Frame-Options "SAMEORIGIN" always;
+add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+add_header X-XSS-Protection "0" always;
+```
+
+### Content Security Policy
+
+```nginx
+add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'self';" always;
+```
+
+CSP was added at the server level and repeated in locations that define their own `add_header` directives.
+
+### Hidden File Protection
+
+```nginx
+location ~ /\.(?!well-known) {
+    deny all;
+    access_log off;
+    log_not_found off;
+}
+```
+
+Blocks access to hidden files and directories while allowing the `.well-known` exception.
+
+### Important Nginx Learning
+
+When a child `location` defines its own `add_header` directives, it does not inherit the parent level's `add_header` directives under the traditional inheritance behavior.
+
+Therefore, security headers and CSP were explicitly added to the relevant locations.
+
+## 6. Topics Implemented
+
+### Topic 1 — Nginx Configuration, Server Blocks and Static Files
+
+**Concepts:**
+- Nginx configuration structure.
+- `server` and `location` blocks.
+- Exact location matching.
+- Prefix matching.
+- `root` and `index`.
+- `try_files`.
+- React SPA fallback.
+
+**Important directives:**
+
+| Directive | Purpose |
+|---|---|
+| `listen` | Defines listening port |
+| `server_name` | Matches hostname |
+| `root` | Defines document root |
+| `index` | Default index file |
+| `location` | Matches request URI |
+| `try_files` | Checks file existence and fallback |
+
+**Testing performed:**
+
+- `/` returned HTTP 200.
+- `/health` returned HTTP 200.
+- `/dashboard` returned HTTP 200 using React SPA fallback.
+- `/assets/missing.js` returned HTTP 404.
+
+**Debugging experience:**
+
+Temporarily changed:
+
+```nginx
+try_files $uri =404;
+```
+
+The `/dashboard` route returned 404.
+
+Restored:
+
+```nginx
+try_files $uri $uri/ /index.html;
+```
+
+After rebuilding, `/dashboard` returned 200.
+
+**Learning:** React client-side routes require an Nginx fallback to `index.html`.
+
+### Topic 2 — Reverse Proxy and Forwarded Headers
+
+**Concepts:**
+- Reverse proxy.
+- Upstream backend.
+- `proxy_pass`.
+- Forwarded request headers.
+- Docker internal networking.
+
+**Important directives:**
+
+```nginx
+location /api/ {
+    proxy_pass http://notes_backend;
+
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
+**Learning:**
+
+Nginx receives the client request and forwards it to Express.
+
+`proxy_pass http://notes_backend;` preserves the original `/api/` URI prefix in this configuration.
+
+**Testing performed:**
+
+- `/api/health` returned HTTP 200.
+- `/api/notes` returned sample notes.
+- Forwarded headers were tested through a temporary debugging endpoint.
+
+### Topic 3 — Load Balancing
+
+**Concepts:**
+
+Three backend instances were deployed using Docker Compose.
+
+Nginx supports multiple load-balancing methods.
+
+**Round Robin**
+
+```nginx
+upstream notes_backend {
+    server backend1:3000;
+    server backend2:3000;
+    server backend3:3000;
+}
+```
+
+Requests are distributed sequentially among available servers.
+
+**Least Connections**
+
+```nginx
+upstream notes_backend {
+    least_conn;
+
+    server backend1:3000;
+    server backend2:3000;
+    server backend3:3000;
+}
+```
+
+Selects the server with the fewest active connections.
+
+**IP Hash**
+
+```nginx
+upstream notes_backend {
+    ip_hash;
+
+    server backend1:3000;
+    server backend2:3000;
+    server backend3:3000;
+}
+```
+
+Uses the client IP address to determine the backend, providing basic client affinity.
+
+**Testing performed:**
+
+- Round Robin: observed requests reaching all three backends.
+- Least Connections: concurrent requests reached all three backends.
+- IP Hash: repeated requests from the same client reached the same backend.
+- Temporary diagnostic headers and slow API routes were removed during cleanup.
+
+**Current configuration uses IP Hash.**
+
+### Topic 4 — Failover, Timeouts and Retries
+
+**Upstream configuration:**
+
+```nginx
+upstream notes_backend {
+    ip_hash;
+
+    server backend1:3000 max_fails=2 fail_timeout=10s;
+    server backend2:3000 max_fails=2 fail_timeout=10s;
+    server backend3:3000 max_fails=2 fail_timeout=10s;
+}
+```
+
+**Timeout configuration:**
+
+```nginx
+proxy_connect_timeout 3s;
+proxy_send_timeout 5s;
+proxy_read_timeout 5s;
+```
+
+**Retry configuration:**
+
+```nginx
+proxy_next_upstream error timeout http_502 http_503 http_504;
+proxy_next_upstream_tries 3;
+```
+
+**Learning:**
+
+- `max_fails` controls the failure threshold.
+- `fail_timeout` defines the failure observation period and temporary unavailable period.
+- `proxy_connect_timeout` controls upstream connection establishment.
+- `proxy_send_timeout` controls writes to the upstream.
+- `proxy_read_timeout` controls waits between upstream read operations.
+- `proxy_next_upstream` specifies conditions for trying another upstream.
+
+**Testing performed:**
+
+1. Stopped backend1.
+2. Sent five API requests.
+3. All five requests returned HTTP 200 through healthy backend instances.
+4. Started backend1 again.
+5. Tested the slow endpoint with an 8-second response delay.
+6. With a 5-second read timeout and retry settings, the request returned HTTP 504 after approximately 15 seconds.
+7. Removed the temporary slow endpoint.
+8. Restored IP Hash and rebuilt the services.
+
+**Important learning:** A 504 Gateway Timeout indicates that Nginx did not receive a timely upstream response.
+
+### Topic 5 — HTTPS, SSL/TLS, HTTP/2 and Redirects
+
+**Concepts:**
+
+- HTTPS.
+- SSL/TLS certificates.
+- Self-signed certificates.
+- TLS termination.
+- HTTP-to-HTTPS redirection.
+- HTTP/2.
+- Secure certificate handling.
+
+**Certificate generation:**
+
+Generated a local self-signed certificate using a temporary Alpine Docker container and OpenSSL.
+
+```bash
+openssl req -x509 -nodes -days 365 \
+-newkey rsa:2048 \
+-keyout noteshub.key \
+-out noteshub.crt \
+-subj '/CN=localhost' \
+-addext 'subjectAltName=DNS:localhost,IP:127.0.0.1'
+```
+
+Generated files:
+
+- `noteshub.crt` — SSL certificate.
+- `noteshub.key` — private key.
+
+**HTTPS configuration:**
+
+```nginx
+listen 443 ssl;
+http2 on;
+
+ssl_certificate /etc/nginx/certs/noteshub.crt;
+ssl_certificate_key /etc/nginx/certs/noteshub.key;
+
+ssl_protocols TLSv1.2 TLSv1.3;
+```
+
+**HTTP redirect:**
+
+```nginx
+server {
+    listen 80;
+    server_name localhost;
+
+    return 301 https://$host:8443$request_uri;
 }
 ```
 
 **Testing performed:**
 
-- Connected to `wss://localhost:8443/ws`.
-- Verified successful WebSocket handshake.
-- Received welcome message from backend.
-- Sent a test message and received an echo response.
-- Tested five separate WebSocket clients successfully.
-- Verified backend connection and message logs.
+| Test | Result |
+|---|---|
+| Nginx configuration test | Successful |
+| HTTPS frontend | HTTP 200 |
+| HTTP redirect | HTTP 301 |
+| HTTPS backend API | HTTP 200 |
+| HTTP/2 negotiation | HTTP/2 200 |
 
-**Important learning:**
+HTTPS frontend test:
 
-WebSocket connections are persistent and remain connected to the selected backend. Existing connections do not automatically migrate if that backend fails.
+```powershell
+curl.exe -k -i https://localhost:8443/
+```
 
-With IP Hash enabled, clients sharing the same public IP may be routed to the same backend.
+HTTP redirect test:
 
-## 7. Topic 9 — Nginx Logging and Debugging
+```powershell
+curl.exe -I http://localhost:8080/
+```
+
+HTTPS API test:
+
+```powershell
+curl.exe -k -i https://localhost:8443/api/health
+```
+
+HTTP/2 test:
+
+```powershell
+docker run --rm alpine:latest sh -c "apk add --no-cache curl && curl -k -I --http2 https://host.docker.internal:8443/"
+```
+
+Actual response:
+
+```text
+HTTP/2 200
+server: nginx/1.30.9
+```
+
+**Important production note:**
+
+The current certificate is self-signed and intended for local development.
+
+Production deployment should use a trusted CA certificate, automated renewal, secure private-key storage and appropriate TLS configuration.
+
+### Topic 6 — Gzip Compression, Browser Caching and Proxy Caching
 
 **Concepts:**
-- Access logs.
-- Error logs.
-- Custom log formats.
-- Request processing time.
-- Upstream response time.
-- Live log monitoring.
-- Backend failure investigation.
 
-### Custom Log Format
+- Gzip response compression.
+- `Accept-Encoding`.
+- `Content-Encoding`.
+- `Vary`.
+- Browser caching.
+- Cache-Control directives.
+- Nginx proxy cache.
+- Cache status monitoring.
+- Cache bypass.
 
-```nginx
-log_format noteshub_logs
-    '$remote_addr - [$time_local] '
-    '"$request" $status $body_bytes_sent '
-    'request_time=$request_time '
-    'upstream=$upstream_addr '
-    'upstream_time=$upstream_response_time';
-```
+#### A. Gzip Compression
 
-Enabled the custom format inside the HTTPS server block:
+Gzip compresses eligible HTTP responses before sending them to the client.
 
-```nginx
-access_log /var/log/nginx/access.log noteshub_logs;
-```
+Important directives:
 
-### Important Log Fields
-
-| Field | Meaning |
+| Directive | Purpose |
 |---|---|
-| `$remote_addr` | Client IP address |
-| `$request` | HTTP request |
-| `$status` | HTTP response status |
-| `$body_bytes_sent` | Response body size |
-| `$request_time` | Total request processing time |
-| `$upstream_addr` | Selected upstream address(es) |
-| `$upstream_response_time` | Upstream response time(s) |
+| `gzip on` | Enables compression |
+| `gzip_vary on` | Adds `Vary: Accept-Encoding` |
+| `gzip_min_length` | Minimum response size for compression |
+| `gzip_comp_level` | Compression level |
+| `gzip_types` | MIME types eligible for compression |
+| `gzip_proxied` | Controls compression of proxied responses |
 
-### Docker Logging
+**Testing performed:**
 
-The Nginx container exposes access and error logs through standard output and standard error.
+The initial HTML page was only 333 bytes, so it did not meet the configured 1024-byte minimum.
 
-Useful commands:
-
-```powershell
-docker compose logs nginx
-```
+Instead, tested the larger Vite JavaScript asset:
 
 ```powershell
-docker compose logs --tail=30 nginx
+curl.exe -k -I -H "Accept-Encoding: gzip" https://localhost:8443/assets/index-gcIwIHrK.js
 ```
 
-```powershell
-docker compose logs -f nginx
-```
-
-### Testing Performed
-
-- Verified custom access logging using `/api/health`.
-- Verified HTTP 404 logging using an unavailable API route.
-- Monitored Nginx logs in real time.
-- Identified upstream timeout errors.
-- Investigated backend failure and retry behavior.
-
-### Backend Failover Debugging
-
-Stopped backend1:
-
-```powershell
-docker compose stop backend1
-```
-
-Sent an API request:
-
-```powershell
-curl.exe -k https://localhost:8443/api/health
-```
-
-The API continued returning HTTP 200 through another backend.
-
-**Actual Nginx error log:**
+Verified response headers:
 
 ```text
-upstream timed out (110: Operation timed out)
+Content-Type: application/javascript
+Vary: Accept-Encoding
+Content-Encoding: gzip
 ```
 
-**Actual access log:**
+**Compression measurement:**
+
+| Measurement | Size |
+|---|---:|
+| Original JavaScript | 222,511 bytes |
+| Gzip-compressed JavaScript | 69,256 bytes |
+| Approximate reduction | 68.87% |
+
+This demonstrated a significant reduction in transferred response size.
+
+#### B. Browser Caching
+
+Browser caching stores eligible resources locally to reduce repeat downloads.
+
+**Static asset caching:**
+
+```nginx
+location ^~ /assets/ {
+    try_files $uri =404;
+
+    add_header Cache-Control "public, max-age=31536000, immutable" always;
+}
+```
+
+**HTML caching:**
+
+```nginx
+location / {
+    try_files $uri $uri/ /index.html;
+
+    add_header Cache-Control "no-cache" always;
+}
+```
+
+**Testing performed:**
+
+- `/assets/` returned `Cache-Control: public, max-age=31536000, immutable`.
+- `/` returned `Cache-Control: no-cache`.
+
+**Important difference:**
+
+| Directive | Meaning |
+|---|---|
+| `no-cache` | Allows storage but requires revalidation before reuse |
+| `no-store` | Prevents storing the response |
+| `max-age=31536000` | Freshness lifetime of one year |
+| `immutable` | Indicates that the resource will not change during its freshness lifetime |
+
+Hashed Vite assets are suitable for long-term caching because a content change generates a different filename.
+
+#### C. Nginx Proxy Caching
+
+Proxy caching stores eligible upstream responses in Nginx so repeat requests can be served without contacting the backend every time.
+
+**Cache zone:**
+
+```nginx
+proxy_cache_path /var/cache/nginx
+    levels=1:2
+    keys_zone=NOTESHUB:10m
+    max_size=100m
+    inactive=60m
+    use_temp_path=off;
+```
+
+**API cache configuration:**
+
+```nginx
+location = /api/notes {
+    proxy_pass http://notes_backend;
+
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+
+    proxy_cache NOTESHUB;
+    proxy_cache_valid 200 30s;
+    proxy_cache_key "$scheme$request_method$host$request_uri";
+
+    proxy_cache_bypass $http_cache_control;
+    proxy_no_cache $http_cache_control;
+
+    add_header X-Cache-Status $upstream_cache_status always;
+}
+```
+
+**Cache status values:**
+
+| Status | Meaning |
+|---|---|
+| `MISS` | No valid cached response was available |
+| `HIT` | Response served from cache |
+| `EXPIRED` | Cached response expired and needed refreshing |
+| `BYPASS` | Request bypassed the cache |
+
+**Testing performed:**
+
+- First request returned `MISS`.
+- Repeat request within the cache validity period returned `HIT`.
+- After the 30-second validity period, request returned `EXPIRED`.
+- A subsequent request returned `HIT` after the cache was refreshed.
+- Sending `Cache-Control: no-cache` returned `BYPASS`.
+
+Bypass test:
+
+```powershell
+curl.exe -k -i -H "Cache-Control: no-cache" https://localhost:8443/api/notes
+```
+
+Verified:
 
 ```text
-"GET /api/health HTTP/1.1" 200 111
-request_time=3.013
-upstream=172.21.0.4:3000, 172.21.0.3:3000
-upstream_time=3.003, 0.010
+HTTP/1.1 200 OK
+X-Cache-Status: BYPASS
 ```
 
-This demonstrated:
+**Important production considerations:**
 
-1. The first upstream connection timed out.
-2. Nginx attempted another upstream.
-3. The second backend responded successfully.
-4. The client ultimately received HTTP 200.
+- Cache only responses that are safe to reuse.
+- Avoid caching sensitive or user-specific responses without an appropriate cache policy.
+- The current cache is configured for the exact `/api/notes` endpoint, not the entire API.
+- The bypass condition currently treats any non-empty `Cache-Control` request header as a bypass signal.
 
-Backend1 was subsequently restarted and all services were verified running.
+### Topic 7 — Rate Limiting, Security Headers and Nginx Hardening
 
-**Learning:** Custom logging makes it easier to investigate slow requests, upstream failures, retries and backend response times.
+**Concepts:**
 
-## 8. Final Verification
+- API rate limiting.
+- HTTP 429 responses.
+- Security response headers.
+- Content Security Policy.
+- `add_header` inheritance.
+- Nginx version hiding.
+- Hidden-file protection.
 
-Final smoke tests performed:
+#### A. Rate Limiting
 
-| Component | Test | Result |
-|---|---|---|
-| Frontend | HTTPS `/` | HTTP 200 |
-| Backend | `/api/health` | Successful JSON response |
-| Notes API | `/api/notes` | Successful JSON response |
-| Security headers | HTTPS frontend | Verified |
-| Content Security Policy | HTTPS frontend | Verified |
-| WebSockets | WSS `/ws` | Connection and echo successful |
-| Failover | Backend1 stopped | HTTP 200 through another backend |
-| Logging | Custom access format | Verified |
+Rate limiting controls how frequently clients can make requests.
 
-All three backend instances and the Nginx container were subsequently verified running using:
+It helps protect APIs against excessive traffic and reduces the impact of abusive request patterns.
+
+**Important directives:**
+
+| Directive | Purpose |
+|---|---|
+| `limit_req_zone` | Defines a shared rate-limiting zone |
+| `limit_req` | Applies a rate limit |
+| `limit_req_status` | Configures the rejection status code |
+
+**Testing performed:**
+
+Sent 30 consecutive requests to the API:
+
+```powershell
+1..30 | ForEach-Object {
+    $status = curl.exe -k -s -o NUL -w "%{http_code}" https://localhost:8443/api/notes
+    Write-Host "Request $_ : $status"
+}
+```
+
+Observed:
+
+```text
+Request 1 : 200
+Request 2 : 200
+...
+Request 13 : 200
+Request 14 : 429
+Request 15 : 429
+...
+```
+
+Both HTTP 200 and HTTP 429 responses were observed.
+
+**Learning:**
+
+- `200 OK` means the request was allowed.
+- `429 Too Many Requests` means the request exceeded the configured rate limit.
+- Some later requests were allowed as the rate limiter's capacity replenished over time.
+
+#### B. Security Headers
+
+Configured the following headers:
+
+```nginx
+add_header X-Content-Type-Options "nosniff" always;
+add_header X-Frame-Options "SAMEORIGIN" always;
+add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+add_header X-XSS-Protection "0" always;
+```
+
+| Header | Purpose |
+|---|---|
+| `X-Content-Type-Options: nosniff` | Prevents MIME-type sniffing |
+| `X-Frame-Options: SAMEORIGIN` | Restricts framing to the same origin |
+| `Referrer-Policy` | Controls referrer information sharing |
+| `X-XSS-Protection: 0` | Disables the legacy browser XSS filter |
+
+The `always` parameter makes the headers apply to error responses as well.
+
+**Testing performed:**
+
+```powershell
+curl.exe -k -I https://localhost:8443/
+```
+
+Verified:
+
+```text
+X-Content-Type-Options: nosniff
+X-Frame-Options: SAMEORIGIN
+Referrer-Policy: strict-origin-when-cross-origin
+X-XSS-Protection: 0
+```
+
+The same security headers were also verified on `/api/notes`.
+
+#### C. Content Security Policy (CSP)
+
+CSP controls the sources from which the browser is allowed to load resources.
+
+Configured policy:
+
+```nginx
+add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'self';" always;
+```
+
+**Important directives:**
+
+| Directive | Purpose |
+|---|---|
+| `default-src 'self'` | Same-origin default resource policy |
+| `script-src 'self'` | Allows scripts from the same origin |
+| `style-src` | Allows same-origin and inline styles |
+| `img-src` | Allows same-origin images and data URLs |
+| `connect-src 'self'` | Restricts network connections to the same origin |
+| `font-src` | Controls font sources |
+| `object-src 'none'` | Blocks embedded objects |
+| `base-uri 'self'` | Restricts base URL changes |
+| `frame-ancestors 'self'` | Restricts which origins can embed the page |
+
+CSP was verified on both the frontend and API responses.
+
+**Important:** This is a baseline policy for the current same-origin setup. External APIs, fonts, scripts or image providers may require additional CSP sources. Test CSP in a real browser before production deployment.
+
+#### D. Nginx `add_header` Inheritance
+
+An important issue occurred during implementation.
+
+Security headers initially appeared in the HTTPS server configuration but were missing from some location responses.
+
+**Reason:**
+
+Under traditional Nginx inheritance behavior, when a child location defines its own `add_header`, it does not inherit the parent's `add_header` directives.
+
+**Resolution:**
+
+Security headers and CSP were repeated inside the relevant locations:
+
+- `location = /api/notes`
+- `location ^~ /assets/`
+- `location /`
+
+After the change, frontend and API responses both included the expected headers.
+
+#### E. Hide Nginx Version
+
+Configuration:
+
+```nginx
+server_tokens off;
+```
+
+**Testing performed:**
+
+Before:
+
+```text
+Server: nginx/1.30.9
+```
+
+After:
+
+```text
+Server: nginx
+```
+
+The Nginx version number was successfully hidden from the response header.
+
+#### F. Hidden File Protection
+
+Configuration:
+
+```nginx
+location ~ /\.(?!well-known) {
+    deny all;
+    access_log off;
+    log_not_found off;
+}
+```
+
+**Testing performed:**
+
+Tested access to `.env`:
+
+```powershell
+curl.exe -k -i https://localhost:8443/.env
+```
+
+Verified:
+
+```text
+HTTP/1.1 403 Forbidden
+```
+
+Tested access to `.git/config`:
+
+```powershell
+curl.exe -k -i https://localhost:8443/.git/config
+```
+
+Verified:
+
+```text
+HTTP/1.1 403 Forbidden
+```
+
+**Learning:** Sensitive configuration files and Git metadata should never be publicly accessible through a web server.
+
+**Production note:** Rate limiting is not a complete DDoS protection solution. When running behind a load balancer or proxy, client IP handling must be configured carefully and forwarded IP headers should only be trusted from known proxies.
+
+## 7. Useful Docker Commands
+
+Start all services:
+
+```powershell
+docker compose up -d --build
+```
+
+Stop services:
+
+```powershell
+docker compose down
+```
+
+View running containers:
 
 ```powershell
 docker compose ps
 ```
 
-## 9. Project Progress
+View logs:
+
+```powershell
+docker compose logs -f nginx
+```
+
+Test Nginx configuration:
+
+```powershell
+docker compose exec nginx nginx -t
+```
+
+Display complete active configuration:
+
+```powershell
+docker compose exec nginx nginx -T
+```
+
+Reload Nginx:
+
+```powershell
+docker compose exec nginx nginx -s reload
+```
+
+Rebuild Nginx:
+
+```powershell
+docker compose up -d --build nginx
+```
+
+Rebuild backend instances:
+
+```powershell
+docker compose up -d --build backend1 backend2 backend3
+```
+
+Search active configuration for a directive:
+
+```powershell
+docker compose exec nginx nginx -T | Select-String "gzip"
+```
+
+## 8. Local Application URLs
+
+| URL | Purpose |
+|---|---|
+| http://localhost:8080 | HTTP frontend, redirects to HTTPS |
+| https://localhost:8443 | HTTPS frontend |
+| https://localhost:8443/api/health | Backend health API |
+| https://localhost:8443/api/notes | Notes API |
+| https://localhost:8443/health | Nginx health endpoint |
+
+For local self-signed certificate testing, use `curl.exe -k`.
+
+Browsers may show a certificate security warning because the certificate is not issued by a trusted CA.
+
+## 9. Debugging Journal
+
+| Problem | Resolution / Learning |
+|---|---|
+| Docker Engine unavailable | Started Docker Desktop |
+| Missing frontend build script | Added Vite build script |
+| React route returned 404 | Restored SPA fallback |
+| Old backend containers remained | Used `docker compose down --remove-orphans` |
+| Backend failover test | Stopped one backend and verified API availability |
+| Nginx config changes not reflected | Rebuilt Nginx image |
+| Temporary slow endpoint returned 200 | Discovered old config was still active; rebuilt Nginx |
+| Nginx couldn't resolve stopped backend | Restarted backend before testing configuration |
+| OpenSSL unavailable on host/container | Used temporary Alpine container |
+| HTTP/2 absent in Windows curl | Used Alpine curl with HTTP/2 support |
+| Gzip not visible on small HTML response | Tested a larger JavaScript asset because of `gzip_min_length` |
+| Proxy cache returned EXPIRED | Waited beyond the 30-second cache validity period |
+| Cache bypass needed | Used `Cache-Control: no-cache` request header |
+| Security headers missing from locations | Learned `add_header` inheritance behavior and repeated headers in child locations |
+| CSP missing from frontend response | Checked active config with `nginx -T` and corrected location-level headers |
+| Nginx version exposed | Added `server_tokens off` |
+| Hidden files accessible by URL pattern | Added regex location with `deny all` |
+| `.env` and `.git/config` requests | Verified HTTP 403 Forbidden |
+
+## 10. Interview Questions and Answers
+
+**Q1. What is Nginx?**
+
+Nginx is a high-performance web server that can also act as a reverse proxy, load balancer and HTTP cache.
+
+**Q2. What is a reverse proxy?**
+
+A reverse proxy sits between clients and backend servers. It receives client requests and forwards them to appropriate backend services.
+
+**Q3. What is load balancing?**
+
+Load balancing distributes incoming requests across multiple backend servers to improve availability and distribute workload.
+
+**Q4. What is the difference between Round Robin and Least Connections?**
+
+Round Robin distributes requests sequentially. Least Connections selects the server with the fewest active connections.
+
+**Q5. What is IP Hash?**
+
+IP Hash uses the client's IP address to determine which backend server receives the request.
+
+**Q6. What is the difference between HTTP and HTTPS?**
+
+HTTP transfers data without transport encryption. HTTPS uses TLS to encrypt communication and authenticate the server.
+
+**Q7. What is TLS termination?**
+
+TLS termination means Nginx decrypts incoming HTTPS traffic before forwarding requests to backend services.
+
+**Q8. What is a self-signed certificate?**
+
+A certificate signed by its own issuer rather than a publicly trusted certificate authority. It is useful for development and testing.
+
+**Q9. What is HTTP/2?**
+
+HTTP/2 is a newer HTTP protocol that supports features such as multiplexing multiple streams over a single connection.
+
+**Q10. What is a 301 redirect?**
+
+HTTP 301 indicates that a resource has permanently moved to another URL.
+
+**Q11. What is the difference between 502, 503 and 504?**
+
+- 502: Bad Gateway — invalid response from upstream.
+- 503: Service Unavailable — service cannot currently handle the request.
+- 504: Gateway Timeout — upstream response was not received in time.
+
+**Q12. Why use Docker Compose?**
+
+Docker Compose allows multiple related containers to be defined and managed using one YAML configuration.
+
+**Q13. What is the purpose of an upstream block?**
+
+It defines a group of backend servers that Nginx can use for reverse proxying and load balancing.
+
+**Q14. Why use multi-stage Docker builds?**
+
+To separate build dependencies from the final runtime image, reducing unnecessary dependencies in the production image.
+
+**Q15. Why should a private SSL key not be committed to GitHub?**
+
+Anyone who obtains the private key may be able to impersonate the service or compromise its TLS identity.
+
+**Q16. What is Gzip compression?**
+
+Gzip compresses HTTP response bodies to reduce the amount of data transferred between the server and client.
+
+**Q17. What is the purpose of `gzip_vary on`?**
+
+It adds the `Vary: Accept-Encoding` response header so caches can distinguish compressed and uncompressed representations.
+
+**Q18. What is the difference between `no-cache` and `no-store`?**
+
+`no-cache` allows a response to be stored but requires revalidation before reuse. `no-store` instructs caches not to store the response.
+
+**Q19. What is proxy caching in Nginx?**
+
+Proxy caching stores eligible upstream responses so Nginx can serve repeat requests without contacting the backend every time.
+
+**Q20. What do MISS, HIT and EXPIRED mean?**
+
+- MISS: No valid cached response was available.
+- HIT: Response was served from cache.
+- EXPIRED: The cached response exceeded its validity period and needed refreshing.
+
+**Q21. What is cache bypass?**
+
+Cache bypass tells Nginx not to use a cached response for a particular request.
+
+**Q22. What is rate limiting?**
+
+Rate limiting restricts how frequently clients can send requests to protect APIs from excessive traffic.
+
+**Q23. What does HTTP 429 mean?**
+
+429 Too Many Requests indicates that the client has exceeded the configured request rate limit.
+
+**Q24. What is Content Security Policy?**
+
+CSP is a browser security mechanism that restricts which sources are allowed to load scripts, styles, images and other resources.
+
+**Q25. What is the purpose of `X-Content-Type-Options: nosniff`?**
+
+It tells the browser not to guess the MIME type of a response.
+
+**Q26. What does `server_tokens off` do?**
+
+It hides the Nginx version number from generated response headers and error pages.
+
+**Q27. Why block `.env` and `.git` files?**
+
+These files may contain secrets, credentials, configuration details or repository metadata that should not be publicly exposed.
+
+**Q28. Why did the security headers disappear from some locations?**
+
+Because child locations defining their own `add_header` directives do not inherit the parent's headers under traditional Nginx inheritance behavior.
+
+## 11. One-Minute Project Explanation
+
+"I built NotesHub, a production-style web deployment project using React, Node.js, Express, Docker and Nginx.
+
+I containerized the frontend and backend and deployed three separate backend instances using Docker Compose.
+
+I configured Nginx as a reverse proxy and load balancer, implementing Round Robin, Least Connections and IP Hash strategies.
+
+I also implemented backend failure handling, upstream timeouts and retries.
+
+For secure communication, I generated a self-signed SSL certificate, configured HTTPS, implemented HTTP-to-HTTPS redirection and successfully verified HTTP/2 negotiation.
+
+I then implemented Gzip compression, browser caching and proxy caching to improve response delivery.
+
+Finally, I configured API rate limiting, security headers, Content Security Policy, Nginx version hiding and hidden-file protection.
+
+This project helped me understand real-world web server configuration, reverse proxy architecture, container networking, load balancing, TLS, caching and web security."
+
+## 12. Revision Sheet
+
+| Concept | Remember |
+|---|---|
+| `server` | Virtual server configuration |
+| `location` | Request URI matching |
+| `root` | Static file directory |
+| `try_files` | File existence and fallback |
+| `proxy_pass` | Forward requests |
+| `upstream` | Backend server group |
+| `ip_hash` | Client IP affinity |
+| `least_conn` | Fewest active connections |
+| `max_fails` | Failure threshold |
+| `fail_timeout` | Failure observation / unavailable period |
+| `proxy_read_timeout` | Upstream read wait |
+| `proxy_next_upstream` | Retry conditions |
+| `listen 443 ssl` | HTTPS listener |
+| `ssl_certificate` | Public certificate |
+| `ssl_certificate_key` | Private key |
+| `http2 on` | Enable HTTP/2 |
+| `return 301` | Permanent redirect |
+| `gzip on` | Enable compression |
+| `gzip_types` | Eligible MIME types |
+| `Cache-Control` | Browser caching policy |
+| `proxy_cache_path` | Defines proxy cache storage and zone |
+| `proxy_cache` | Enables a cache zone |
+| `proxy_cache_valid` | Cache response validity |
+| `X-Cache-Status` | Shows cache result |
+| `limit_req_zone` | Defines rate-limit zone |
+| `limit_req` | Applies rate limiting |
+| `429` | Too Many Requests |
+| `add_header` | Adds response headers |
+| `Content-Security-Policy` | Controls browser resource sources |
+| `server_tokens off` | Hides Nginx version |
+| `deny all` | Blocks access |
+| `403` | Forbidden |
+
+---
+
+## 13. Project Progress
 
 - [x] Topic 1 — Nginx basics and static hosting
 - [x] Topic 2 — Reverse proxy
@@ -184,22 +1334,23 @@ docker compose ps
 - [x] Topic 5 — HTTPS, TLS, HTTP/2 and redirects
 - [x] Topic 6 — Gzip, browser caching and proxy caching
 - [x] Topic 7 — Rate limiting, security headers and hardening
-- [x] Topic 8 — WebSockets
-- [x] Topic 9 — Logging and debugging
-- [ ] Topic 10 — Linux VM deployment, Certbot, zero-downtime deployment and canary releases
+- [ ] Topic 8 — WebSockets
+- [ ] Topic 9 — Logging and debugging 502/503/504
+- [ ] Topic 10 — Linux VM, Certbot, zero-downtime reload and canary releases
 
-**Current progress: 9/10 topics completed (90%).**
+**Current progress: 7/10 topics completed (70%).**
 
-## 10. Future Improvements
+## 14. Future Improvements
 
+- Replace local self-signed certificate with Let's Encrypt.
+- Automate SSL certificate renewal.
+- Add WebSocket proxy support.
+- Improve monitoring and centralized logging.
 - Deploy on a Linux virtual machine.
-- Replace the self-signed certificate with Let's Encrypt.
-- Automate SSL certificate renewal using Certbot.
 - Implement zero-downtime deployment.
 - Implement canary releases.
-- Add centralized logging and monitoring.
-- Review caching policies for authenticated and user-specific responses.
+- Review cache policies for authenticated and user-specific responses.
 - Test CSP against all frontend resources in a browser.
 - Improve production rate limiting and trusted-proxy configuration.
 
-**Project Status:** Topics 1–9 implemented and tested locally using Docker Compose. Topic 10 remains planned.
+**Project Status:** Topics 1–7 implemented and tested locally using Docker Compose.
