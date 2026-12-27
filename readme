@@ -1,780 +1,205 @@
-# NotesHub — Production-Style Nginx Reverse Proxy & Load Balancer
-
-A hands-on DevOps and backend infrastructure project demonstrating how to deploy a React frontend and multiple Node.js backend instances behind Nginx using Docker Compose.
-
-## 1. Project Overview
-
-NotesHub is a containerized web application designed to understand and implement real-world Nginx concepts.
-
-The project includes:
-
-- React frontend served through Nginx.
-- Node.js + Express backend.
-- Multiple backend instances.
-- Nginx reverse proxy.
-- Load balancing.
-- Backend failover and timeout handling.
-- HTTPS using SSL/TLS.
-- HTTP-to-HTTPS redirection.
-- HTTP/2 support.
-- Docker Compose-based deployment.
-
-### Tech Stack
-
-| Technology | Purpose |
-|---|---|
-| React + Vite | Frontend |
-| Node.js | Backend runtime |
-| Express.js | REST API |
-| Nginx | Web server, reverse proxy and load balancer |
-| Docker | Containerization |
-| Docker Compose | Multi-container orchestration |
-| OpenSSL | SSL certificate generation |
-| HTTP/2 | Modern HTTP protocol |
-
-## 2. Architecture
-
-```text
-                  CLIENT / BROWSER
-                         |
-              HTTP :8080 / HTTPS :8443
-                         |
-                         v
-              +---------------------+
-              |       NGINX         |
-              |                     |
-              | Static File Server  |
-              | Reverse Proxy       |
-              | Load Balancer       |
-              | TLS Termination     |
-              +---------------------+
-                         |
-                Upstream Group
-                 notes_backend
-                         |
-          +--------------+--------------+
-          |              |              |
-          v              v              v
-     +---------+    +---------+    +---------+
-     |Backend 1|    |Backend 2|    |Backend 3|
-     | Express |    | Express |    | Express |
-     |  :3000  |    |  :3000  |    |  :3000  |
-     +---------+    +---------+    +---------+
-```
-
-### Request Flow
-
-1. Client sends an HTTP or HTTPS request.
-2. HTTP requests are redirected to HTTPS.
-3. Nginx terminates the TLS connection.
-4. Static frontend requests are served directly by Nginx.
-5. API requests are forwarded to the backend upstream group.
-6. Nginx distributes requests among backend instances according to the configured load-balancing method.
-7. Express processes the request and returns JSON.
-8. Nginx sends the response to the client.
-
-## 3. Project Structure
-
-```text
-NotesHub/
-│
-├── backend/
-│   ├── package.json
-│   ├── server.js
-│   └── Dockerfile
-│
-├── frontend/
-│   ├── index.html
-│   ├── package.json
-│   └── src/
-│       ├── App.jsx
-│       └── main.jsx
-│
-├── nginx/
-│   ├── default.conf
-│   └── certs/
-│       ├── noteshub.crt
-│       └── noteshub.key
-│
-├── Dockerfile
-├── docker-compose.yml
-├── .dockerignore
-├── .gitignore
-└── README.md
-```
-
-**Security:** The `nginx/certs/` directory contains local development certificates and must remain excluded from Git.
-
-## 4. Docker Configuration
-
-### Root Dockerfile
-
-The Dockerfile uses a multi-stage build.
-
-```dockerfile
-FROM node:24-alpine AS build
-
-WORKDIR /app
-
-COPY frontend/package*.json ./
-RUN npm install
-
-COPY frontend/ ./
-RUN npm run build
-
-
-FROM nginx:1.30.9-alpine
-
-COPY nginx/default.conf /etc/nginx/conf.d/default.conf
-COPY --from=build /app/dist /usr/share/nginx/html
-
-COPY nginx/certs/ /etc/nginx/certs/
-
-EXPOSE 80 443
-```
-
-**Why multi-stage builds?**
-
-- First stage builds the React application.
-- Second stage uses a lightweight Nginx image.
-- Only production build files are copied into the final image.
-- Node.js build dependencies are not required in the final Nginx image.
-
-### Backend Dockerfile
-
-```dockerfile
-FROM node:24-alpine
-
-WORKDIR /app
-
-COPY package*.json ./
-
-RUN npm install --omit=dev
-
-COPY server.js ./
-
-EXPOSE 3000
-
-CMD ["npm", "start"]
-```
-
-### Docker Compose
-
-```yaml
-services:
-  nginx:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: noteshub-nginx
-    ports:
-      - "8080:80"
-      - "8443:443"
-    depends_on:
-      - backend1
-      - backend2
-      - backend3
-    restart: unless-stopped
-
-  backend1:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-    expose:
-      - "3000"
-    restart: unless-stopped
-
-  backend2:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-    expose:
-      - "3000"
-    restart: unless-stopped
-
-  backend3:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-    expose:
-      - "3000"
-    restart: unless-stopped
-```
-
-`ports` publishes a container port to the host, while `expose` makes the backend port available to other services on the Docker network without publishing it to the host.
-
-## 5. Nginx Configuration
-
-Current `nginx/default.conf`:
-
-```nginx
-upstream notes_backend {
-    ip_hash;
-
-    server backend1:3000 max_fails=2 fail_timeout=10s;
-    server backend2:3000 max_fails=2 fail_timeout=10s;
-    server backend3:3000 max_fails=2 fail_timeout=10s;
-}
-
-# HTTP server
-server {
-    listen 80;
-    server_name localhost;
-
-    return 301 https://$host:8443$request_uri;
-}
-
-# HTTPS server
-server {
-    listen 443 ssl;
-    http2 on;
-
-    server_name localhost;
-
-    ssl_certificate /etc/nginx/certs/noteshub.crt;
-    ssl_certificate_key /etc/nginx/certs/noteshub.key;
-
-    ssl_protocols TLSv1.2 TLSv1.3;
-
-    root /usr/share/nginx/html;
-    index index.html;
-
-    location = /health {
-        default_type text/plain;
-        return 200 "NotesHub Nginx is running\n";
-    }
-
-    location /api/ {
-        proxy_pass http://notes_backend;
-
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-
-        proxy_connect_timeout 3s;
-        proxy_send_timeout 5s;
-        proxy_read_timeout 5s;
-
-        proxy_next_upstream error timeout http_502 http_503 http_504;
-        proxy_next_upstream_tries 3;
-    }
-
-    location ^~ /assets/ {
-        try_files $uri =404;
-    }
-
-    location / {
-        try_files $uri $uri/ /index.html;
-    }
-}
-```
-
-## 6. Topics Implemented
-
-### Topic 1 — Nginx Configuration, Server Blocks and Static Files
+## 6. Topic 8 — WebSocket Support with Nginx
 
 **Concepts:**
-- Nginx configuration structure.
-- `server` and `location` blocks.
-- Exact location matching.
-- Prefix matching.
-- `root` and `index`.
-- `try_files`.
-- React SPA fallback.
+- WebSocket protocol.
+- HTTP Upgrade mechanism.
+- Persistent connections.
+- WebSocket reverse proxying.
+- Secure WebSockets (WSS).
 
-**Important directives:**
+Implemented WebSocket support using the Node.js `ws` package.
 
-| Directive | Purpose |
-|---|---|
-| `listen` | Defines listening port |
-| `server_name` | Matches hostname |
-| `root` | Defines document root |
-| `index` | Default index file |
-| `location` | Matches request URI |
-| `try_files` | Checks file existence and fallback |
+The Express backend uses Node.js HTTP server integration with a WebSocket server listening on `/ws`.
 
-**Testing performed:**
-
-- `/` returned HTTP 200.
-- `/health` returned HTTP 200.
-- `/dashboard` returned HTTP 200 using React SPA fallback.
-- `/assets/missing.js` returned HTTP 404.
-
-**Debugging experience:**
-
-Temporarily changed:
+**Nginx configuration:**
 
 ```nginx
-try_files $uri =404;
-```
-
-The `/dashboard` route returned 404.
-
-Restored:
-
-```nginx
-try_files $uri $uri/ /index.html;
-```
-
-After rebuilding, `/dashboard` returned 200.
-
-**Learning:** React client-side routes require an Nginx fallback to `index.html`.
-
-### Topic 2 — Reverse Proxy and Forwarded Headers
-
-**Concepts:**
-- Reverse proxy.
-- Upstream backend.
-- `proxy_pass`.
-- Forwarded request headers.
-- Docker internal networking.
-
-**Important directives:**
-
-```nginx
-location /api/ {
+location = /ws {
     proxy_pass http://notes_backend;
+
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
 
     proxy_set_header Host $host;
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
+
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
 }
 ```
 
-**Learning:**
-
-Nginx receives the client request and forwards it to Express.
-
-`proxy_pass http://notes_backend;` preserves the original `/api/` URI prefix in this configuration.
-
 **Testing performed:**
 
-- `/api/health` returned HTTP 200.
-- `/api/notes` returned sample notes.
-- Forwarded headers were tested through a temporary debugging endpoint.
+- Connected to `wss://localhost:8443/ws`.
+- Verified successful WebSocket handshake.
+- Received welcome message from backend.
+- Sent a test message and received an echo response.
+- Tested five separate WebSocket clients successfully.
+- Verified backend connection and message logs.
 
-### Topic 3 — Load Balancing
+**Important learning:**
+
+WebSocket connections are persistent and remain connected to the selected backend. Existing connections do not automatically migrate if that backend fails.
+
+With IP Hash enabled, clients sharing the same public IP may be routed to the same backend.
+
+## 7. Topic 9 — Nginx Logging and Debugging
 
 **Concepts:**
+- Access logs.
+- Error logs.
+- Custom log formats.
+- Request processing time.
+- Upstream response time.
+- Live log monitoring.
+- Backend failure investigation.
 
-Three backend instances were deployed using Docker Compose.
-
-Nginx supports multiple load-balancing methods.
-
-**Round Robin**
-
-```nginx
-upstream notes_backend {
-    server backend1:3000;
-    server backend2:3000;
-    server backend3:3000;
-}
-```
-
-Requests are distributed sequentially among available servers.
-
-**Least Connections**
+### Custom Log Format
 
 ```nginx
-upstream notes_backend {
-    least_conn;
-
-    server backend1:3000;
-    server backend2:3000;
-    server backend3:3000;
-}
+log_format noteshub_logs
+    '$remote_addr - [$time_local] '
+    '"$request" $status $body_bytes_sent '
+    'request_time=$request_time '
+    'upstream=$upstream_addr '
+    'upstream_time=$upstream_response_time';
 ```
 
-Selects the server with the fewest active connections.
-
-**IP Hash**
+Enabled the custom format inside the HTTPS server block:
 
 ```nginx
-upstream notes_backend {
-    ip_hash;
-
-    server backend1:3000;
-    server backend2:3000;
-    server backend3:3000;
-}
+access_log /var/log/nginx/access.log noteshub_logs;
 ```
 
-Uses the client IP address to determine the backend, providing basic client affinity.
+### Important Log Fields
 
-**Testing performed:**
-
-- Round Robin: observed requests reaching all three backends.
-- Least Connections: concurrent requests reached all three backends.
-- IP Hash: repeated requests from the same client reached the same backend.
-- Temporary diagnostic headers and slow API routes were removed during cleanup.
-
-**Current configuration uses IP Hash.**
-
-### Topic 4 — Failover, Timeouts and Retries
-
-**Upstream configuration:**
-
-```nginx
-upstream notes_backend {
-    ip_hash;
-
-    server backend1:3000 max_fails=2 fail_timeout=10s;
-    server backend2:3000 max_fails=2 fail_timeout=10s;
-    server backend3:3000 max_fails=2 fail_timeout=10s;
-}
-```
-
-**Timeout configuration:**
-
-```nginx
-proxy_connect_timeout 3s;
-proxy_send_timeout 5s;
-proxy_read_timeout 5s;
-```
-
-**Retry configuration:**
-
-```nginx
-proxy_next_upstream error timeout http_502 http_503 http_504;
-proxy_next_upstream_tries 3;
-```
-
-**Learning:**
-
-- `max_fails` controls the failure threshold.
-- `fail_timeout` defines the failure observation period and temporary unavailable period.
-- `proxy_connect_timeout` controls upstream connection establishment.
-- `proxy_send_timeout` controls writes to the upstream.
-- `proxy_read_timeout` controls waits between upstream read operations.
-- `proxy_next_upstream` specifies conditions for trying another upstream.
-
-**Testing performed:**
-
-1. Stopped backend1.
-2. Sent five API requests.
-3. All five requests returned HTTP 200 through healthy backend instances.
-4. Started backend1 again.
-5. Tested the slow endpoint with an 8-second response delay.
-6. With a 5-second read timeout and retry settings, the request returned HTTP 504 after approximately 15 seconds.
-7. Removed the temporary slow endpoint.
-8. Restored IP Hash and rebuilt the services.
-
-**Important learning:** A 504 Gateway Timeout indicates that Nginx did not receive a timely upstream response.
-
-### Topic 5 — HTTPS, SSL/TLS, HTTP/2 and Redirects
-
-**Concepts:**
-
-- HTTPS.
-- SSL/TLS certificates.
-- Self-signed certificates.
-- TLS termination.
-- HTTP-to-HTTPS redirection.
-- HTTP/2.
-- Secure certificate handling.
-
-**Certificate generation:**
-
-Generated a local self-signed certificate using a temporary Alpine Docker container and OpenSSL.
-
-```bash
-openssl req -x509 -nodes -days 365 \
--newkey rsa:2048 \
--keyout noteshub.key \
--out noteshub.crt \
--subj '/CN=localhost' \
--addext 'subjectAltName=DNS:localhost,IP:127.0.0.1'
-```
-
-Generated files:
-
-- `noteshub.crt` — SSL certificate.
-- `noteshub.key` — private key.
-
-**HTTPS configuration:**
-
-```nginx
-listen 443 ssl;
-http2 on;
-
-ssl_certificate /etc/nginx/certs/noteshub.crt;
-ssl_certificate_key /etc/nginx/certs/noteshub.key;
-
-ssl_protocols TLSv1.2 TLSv1.3;
-```
-
-**HTTP redirect:**
-
-```nginx
-server {
-    listen 80;
-    server_name localhost;
-
-    return 301 https://$host:8443$request_uri;
-}
-```
-
-**Testing performed:**
-
-| Test | Result |
+| Field | Meaning |
 |---|---|
-| Nginx configuration test | Successful |
-| HTTPS frontend | HTTP 200 |
-| HTTP redirect | HTTP 301 |
-| HTTPS backend API | HTTP 200 |
-| HTTP/2 negotiation | HTTP/2 200 |
+| `$remote_addr` | Client IP address |
+| `$request` | HTTP request |
+| `$status` | HTTP response status |
+| `$body_bytes_sent` | Response body size |
+| `$request_time` | Total request processing time |
+| `$upstream_addr` | Selected upstream address(es) |
+| `$upstream_response_time` | Upstream response time(s) |
 
-HTTPS frontend test:
+### Docker Logging
 
-```powershell
-curl.exe -k -i https://localhost:8443/
-```
+The Nginx container exposes access and error logs through standard output and standard error.
 
-HTTP redirect test:
-
-```powershell
-curl.exe -I http://localhost:8080/
-```
-
-HTTPS API test:
+Useful commands:
 
 ```powershell
-curl.exe -k -i https://localhost:8443/api/health
+docker compose logs nginx
 ```
-
-HTTP/2 test:
 
 ```powershell
-docker run --rm alpine:latest sh -c "apk add --no-cache curl && curl -k -I --http2 https://host.docker.internal:8443/"
+docker compose logs --tail=30 nginx
 ```
-
-Actual response:
-
-```text
-HTTP/2 200
-server: nginx/1.30.9
-```
-
-**Important production note:**
-
-The current certificate is self-signed and intended for local development.
-
-Production deployment should use a trusted CA certificate, automated renewal, secure private-key storage and appropriate TLS configuration.
-
-## 7. Useful Docker Commands
-
-Start all services:
-
-```powershell
-docker compose up -d --build
-```
-
-Stop services:
-
-```powershell
-docker compose down
-```
-
-View running containers:
-
-```powershell
-docker compose ps
-```
-
-View logs:
 
 ```powershell
 docker compose logs -f nginx
 ```
 
-Test Nginx configuration:
+### Testing Performed
+
+- Verified custom access logging using `/api/health`.
+- Verified HTTP 404 logging using an unavailable API route.
+- Monitored Nginx logs in real time.
+- Identified upstream timeout errors.
+- Investigated backend failure and retry behavior.
+
+### Backend Failover Debugging
+
+Stopped backend1:
 
 ```powershell
-docker compose exec nginx nginx -t
+docker compose stop backend1
 ```
 
-Display complete active configuration:
+Sent an API request:
 
 ```powershell
-docker compose exec nginx nginx -T
+curl.exe -k https://localhost:8443/api/health
 ```
 
-Reload Nginx:
+The API continued returning HTTP 200 through another backend.
+
+**Actual Nginx error log:**
+
+```text
+upstream timed out (110: Operation timed out)
+```
+
+**Actual access log:**
+
+```text
+"GET /api/health HTTP/1.1" 200 111
+request_time=3.013
+upstream=172.21.0.4:3000, 172.21.0.3:3000
+upstream_time=3.003, 0.010
+```
+
+This demonstrated:
+
+1. The first upstream connection timed out.
+2. Nginx attempted another upstream.
+3. The second backend responded successfully.
+4. The client ultimately received HTTP 200.
+
+Backend1 was subsequently restarted and all services were verified running.
+
+**Learning:** Custom logging makes it easier to investigate slow requests, upstream failures, retries and backend response times.
+
+## 8. Final Verification
+
+Final smoke tests performed:
+
+| Component | Test | Result |
+|---|---|---|
+| Frontend | HTTPS `/` | HTTP 200 |
+| Backend | `/api/health` | Successful JSON response |
+| Notes API | `/api/notes` | Successful JSON response |
+| Security headers | HTTPS frontend | Verified |
+| Content Security Policy | HTTPS frontend | Verified |
+| WebSockets | WSS `/ws` | Connection and echo successful |
+| Failover | Backend1 stopped | HTTP 200 through another backend |
+| Logging | Custom access format | Verified |
+
+All three backend instances and the Nginx container were subsequently verified running using:
 
 ```powershell
-docker compose exec nginx nginx -s reload
+docker compose ps
 ```
 
-Rebuild Nginx:
-
-```powershell
-docker compose up -d --build nginx
-```
-
-Rebuild backend instances:
-
-```powershell
-docker compose up -d --build backend1 backend2 backend3
-```
-
-## 8. Local Application URLs
-
-| URL | Purpose |
-|---|---|
-| http://localhost:8080 | HTTP frontend, redirects to HTTPS |
-| https://localhost:8443 | HTTPS frontend |
-| https://localhost:8443/api/health | Backend health API |
-| https://localhost:8443/api/notes | Notes API |
-| https://localhost:8443/health | Nginx health endpoint |
-
-For local self-signed certificate testing, use `curl.exe -k`.
-
-Browsers may show a certificate security warning because the certificate is not issued by a trusted CA.
-
-## 9. Debugging Journal
-
-| Problem | Resolution / Learning |
-|---|---|
-| Docker Engine unavailable | Started Docker Desktop |
-| Missing frontend build script | Added Vite build script |
-| React route returned 404 | Restored SPA fallback |
-| Old backend containers remained | Used `docker compose down --remove-orphans` |
-| Backend failover test | Stopped one backend and verified API availability |
-| Nginx config changes not reflected | Rebuilt Nginx image |
-| Temporary slow endpoint returned 200 | Discovered old config was still active; rebuilt Nginx |
-| Nginx couldn't resolve stopped backend | Restarted backend before testing configuration |
-| OpenSSL unavailable on host/container | Used temporary Alpine container |
-| HTTP/2 absent in Windows curl | Used Alpine curl with HTTP/2 support |
-
-## 10. Interview Questions and Answers
-
-**Q1. What is Nginx?**
-
-Nginx is a high-performance web server that can also act as a reverse proxy, load balancer and HTTP cache.
-
-**Q2. What is a reverse proxy?**
-
-A reverse proxy sits between clients and backend servers. It receives client requests and forwards them to appropriate backend services.
-
-**Q3. What is load balancing?**
-
-Load balancing distributes incoming requests across multiple backend servers to improve availability and distribute workload.
-
-**Q4. What is the difference between Round Robin and Least Connections?**
-
-Round Robin distributes requests sequentially. Least Connections selects the server with the fewest active connections.
-
-**Q5. What is IP Hash?**
-
-IP Hash uses the client's IP address to determine which backend server receives the request.
-
-**Q6. What is the difference between HTTP and HTTPS?**
-
-HTTP transfers data without transport encryption. HTTPS uses TLS to encrypt communication and authenticate the server.
-
-**Q7. What is TLS termination?**
-
-TLS termination means Nginx decrypts incoming HTTPS traffic before forwarding requests to backend services.
-
-**Q8. What is a self-signed certificate?**
-
-A certificate signed by its own issuer rather than a publicly trusted certificate authority. It is useful for development and testing.
-
-**Q9. What is HTTP/2?**
-
-HTTP/2 is a newer HTTP protocol that supports features such as multiplexing multiple streams over a single connection.
-
-**Q10. What is a 301 redirect?**
-
-HTTP 301 indicates that a resource has permanently moved to another URL.
-
-**Q11. What is the difference between 502, 503 and 504?**
-
-- 502: Bad Gateway — invalid response from upstream.
-- 503: Service Unavailable — service cannot currently handle the request.
-- 504: Gateway Timeout — upstream response was not received in time.
-
-**Q12. Why use Docker Compose?**
-
-Docker Compose allows multiple related containers to be defined and managed using one YAML configuration.
-
-**Q13. What is the purpose of an upstream block?**
-
-It defines a group of backend servers that Nginx can use for reverse proxying and load balancing.
-
-**Q14. Why use multi-stage Docker builds?**
-
-To separate build dependencies from the final runtime image, reducing unnecessary dependencies in the production image.
-
-**Q15. Why should a private SSL key not be committed to GitHub?**
-
-Anyone who obtains the private key may be able to impersonate the service or compromise its TLS identity.
-
-## 11. One-Minute Project Explanation
-
-"I built NotesHub, a production-style web deployment project using React, Node.js, Express, Docker and Nginx.
-
-I containerized the frontend and backend and deployed three separate backend instances using Docker Compose.
-
-I configured Nginx as a reverse proxy and load balancer, implementing Round Robin, Least Connections and IP Hash strategies.
-
-I also implemented backend failure handling, upstream timeouts and retries.
-
-For secure communication, I generated a self-signed SSL certificate, configured HTTPS, implemented HTTP-to-HTTPS redirection and successfully verified HTTP/2 negotiation.
-
-This project helped me understand real-world web server configuration, reverse proxy architecture, container networking, load balancing, TLS and backend availability."
-
-## 12. Revision Sheet
-
-| Concept | Remember |
-|---|---|
-| `server` | Virtual server configuration |
-| `location` | Request URI matching |
-| `root` | Static file directory |
-| `try_files` | File existence and fallback |
-| `proxy_pass` | Forward requests |
-| `upstream` | Backend server group |
-| `ip_hash` | Client IP affinity |
-| `least_conn` | Fewest active connections |
-| `max_fails` | Failure threshold |
-| `fail_timeout` | Failure observation / unavailable period |
-| `proxy_read_timeout` | Upstream read wait |
-| `proxy_next_upstream` | Retry conditions |
-| `listen 443 ssl` | HTTPS listener |
-| `ssl_certificate` | Public certificate |
-| `ssl_certificate_key` | Private key |
-| `http2 on` | Enable HTTP/2 |
-| `return 301` | Permanent redirect |
-
----
-
-## 13. Project Progress
+## 9. Project Progress
 
 - [x] Topic 1 — Nginx basics and static hosting
 - [x] Topic 2 — Reverse proxy
 - [x] Topic 3 — Load balancing
 - [x] Topic 4 — Failover and timeouts
 - [x] Topic 5 — HTTPS, TLS, HTTP/2 and redirects
-- [ ] Topic 6 — Gzip, browser caching and proxy caching
-- [ ] Topic 7 — Rate limiting, security headers and hardening
-- [ ] Topic 8 — WebSockets
-- [ ] Topic 9 — Logging and debugging 502/503/504
-- [ ] Topic 10 — Linux VM, Certbot, zero-downtime reload and canary releases
+- [x] Topic 6 — Gzip, browser caching and proxy caching
+- [x] Topic 7 — Rate limiting, security headers and hardening
+- [x] Topic 8 — WebSockets
+- [x] Topic 9 — Logging and debugging
+- [ ] Topic 10 — Linux VM deployment, Certbot, zero-downtime deployment and canary releases
 
-**Current progress: 5/10 topics completed (50%).**
+**Current progress: 9/10 topics completed (90%).**
 
-## 14. Future Improvements
+## 10. Future Improvements
 
-- Replace local self-signed certificate with Let's Encrypt.
-- Automate SSL certificate renewal.
-- Add rate limiting and security headers.
-- Configure gzip compression.
-- Implement browser and proxy caching.
-- Add WebSocket proxy support.
-- Improve monitoring and centralized logging.
 - Deploy on a Linux virtual machine.
+- Replace the self-signed certificate with Let's Encrypt.
+- Automate SSL certificate renewal using Certbot.
 - Implement zero-downtime deployment.
+- Implement canary releases.
+- Add centralized logging and monitoring.
+- Review caching policies for authenticated and user-specific responses.
+- Test CSP against all frontend resources in a browser.
+- Improve production rate limiting and trusted-proxy configuration.
 
-**Project Status:** Topics 1–5 implemented and tested locally using Docker Compose.
+**Project Status:** Topics 1–9 implemented and tested locally using Docker Compose. Topic 10 remains planned.
